@@ -69,7 +69,7 @@ void drawBoxBody(const b2Body* body, float halfWidth, float halfHeight, float r,
 }
 
 Box createBox(b2World& world, float x, float y, float halfWidth, float halfHeight, float friction,
-              float restitution, float r, float g, float b) {
+              float restitution, float r, float g, float b, float density = 1.0f) {
     b2BodyDef bodyDef;
     bodyDef.type = b2_dynamicBody;
     bodyDef.position.Set(x, y);
@@ -80,7 +80,7 @@ Box createBox(b2World& world, float x, float y, float halfWidth, float halfHeigh
 
     b2FixtureDef fixtureDef;
     fixtureDef.shape = &shape;
-    fixtureDef.density = 1.0f;
+    fixtureDef.density = density;
     fixtureDef.friction = friction;
     fixtureDef.restitution = restitution;
     body->CreateFixture(&fixtureDef);
@@ -144,7 +144,7 @@ int main() {
                 boxes.push_back(createBox(world, pixelsToMetersX(static_cast<float>(mouseX)),
                                           pixelsToMetersY(static_cast<float>(mouseY)),
                                           kSpawnHalfSize, kSpawnHalfSize, 0.5f, 0.3f, 1.0f, 0.5f,
-                                          0.2f));
+                                          0.2f, 4.0f));
                 spawnTimer = kSpawnCooldown;
             }
 
