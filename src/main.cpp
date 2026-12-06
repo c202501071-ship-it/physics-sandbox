@@ -67,6 +67,8 @@ constexpr float kBallDensity = 3.0f;
 
 constexpr float kWorldWidth = kWindowWidth / kPixelsPerMeter;
 constexpr float kRemoveBelowY = -10.0f;
+constexpr float kExitSensorDepth = 3.0f;
+constexpr float kExitSensorHalfHeight = 1000.0f;
 
 constexpr float kPreviewStep = 0.02f;
 constexpr int kPreviewDots = 100;
@@ -85,12 +87,24 @@ struct Block {
 
 class CannonContactListener final : public b2ContactListener {
 public:
-    CannonContactListener(std::vector<Block>& blocks, const std::vector<b2Body*>& balls)
-        : blocks_(blocks), balls_(balls) {}
+    CannonContactListener(std::vector<Block>& blocks, const std::vector<b2Body*>& balls,
+                          const std::vector<b2Fixture*>& exitSensors,
+                          std::vector<b2Body*>& pendingBallRemovals)
+        : blocks_(blocks),
+          balls_(balls),
+          exitSensors_(exitSensors),
+          pendingBallRemovals_(pendingBallRemovals) {}
 
     void BeginContact(b2Contact* contact) override {
         b2Body* bodyA = contact->GetFixtureA()->GetBody();
         b2Body* bodyB = contact->GetFixtureB()->GetBody();
+        if (isExitSensor(contact->GetFixtureA()) && isBall(bodyB)) {
+            queueBallRemoval(bodyB);
+        }
+        if (isExitSensor(contact->GetFixtureB()) && isBall(bodyA)) {
+            queueBallRemoval(bodyA);
+        }
+
         Block* blockA = findBlock(bodyA);
         Block* blockB = findBlock(bodyB);
 
@@ -143,6 +157,17 @@ private:
         return std::find(balls_.begin(), balls_.end(), body) != balls_.end();
     }
 
+    bool isExitSensor(const b2Fixture* fixture) const {
+        return std::find(exitSensors_.begin(), exitSensors_.end(), fixture) != exitSensors_.end();
+    }
+
+    void queueBallRemoval(b2Body* ball) {
+        if (std::find(pendingBallRemovals_.begin(), pendingBallRemovals_.end(), ball) ==
+            pendingBallRemovals_.end()) {
+            pendingBallRemovals_.push_back(ball);
+        }
+    }
+
     static void markChainContact(Block* blockA, Block* blockB) {
         if (blockA && blockB) {
             if (blockA->knocked) {
@@ -156,6 +181,8 @@ private:
 
     std::vector<Block>& blocks_;
     const std::vector<b2Body*>& balls_;
+    const std::vector<b2Fixture*>& exitSensors_;
+    std::vector<b2Body*>& pendingBallRemovals_;
 };
 
 float metersToPixelsX(float xMeters) {
@@ -196,6 +223,21 @@ b2Body* createStaticBox(b2World& world, float x, float y, float halfWidth, float
     body->CreateFixture(&fixtureDef);
 
     return body;
+}
+
+b2Fixture* createStaticSensorBox(b2World& world, float x, float y, float halfWidth,
+                                 float halfHeight) {
+    b2BodyDef bodyDef;
+    bodyDef.position.Set(x, y);
+    b2Body* body = world.CreateBody(&bodyDef);
+
+    b2PolygonShape shape;
+    shape.SetAsBox(halfWidth, halfHeight);
+
+    b2FixtureDef fixtureDef;
+    fixtureDef.shape = &shape;
+    fixtureDef.isSensor = true;
+    return body->CreateFixture(&fixtureDef);
 }
 
 b2Vec2 muzzlePoint(float angle) {
@@ -335,11 +377,26 @@ int main() {
         b2Body* base = createStaticBox(world, kPivotX, kPivotY - kBaseHalfHeight, kBaseHalfWidth,
                                        kBaseHalfHeight);
 
+        std::vector<b2Fixture*> exitSensors;
+        const float sideSensorHalfWidth = kExitSensorDepth * 0.5f;
+        exitSensors.push_back(createStaticSensorBox(
+            world, -kBallRadius - sideSensorHalfWidth, 0.0f, sideSensorHalfWidth,
+            kExitSensorHalfHeight));
+        exitSensors.push_back(createStaticSensorBox(
+            world, kWorldWidth + kBallRadius + sideSensorHalfWidth, 0.0f, sideSensorHalfWidth,
+            kExitSensorHalfHeight));
+        const float bottomSensorHalfWidth = kWorldWidth * 0.5f + sideSensorHalfWidth + kBallRadius;
+        exitSensors.push_back(createStaticSensorBox(
+            world, kWorldWidth * 0.5f,
+            kRemoveBelowY - kBallRadius - sideSensorHalfWidth, bottomSensorHalfWidth,
+            sideSensorHalfWidth));
+
         std::vector<Block> blocks;
         buildTower(world, blocks);
 
         std::vector<b2Body*> balls;
-        CannonContactListener contactListener(blocks, balls);
+        std::vector<b2Body*> pendingBallRemovals;
+        CannonContactListener contactListener(blocks, balls, exitSensors, pendingBallRemovals);
         world.SetContactListener(&contactListener);
 
         glClearColor(0.2f, 0.3f, 0.3f, 1.0f);
@@ -403,6 +460,14 @@ int main() {
             accumulator += frameTime;
             while (accumulator >= kStepDt) {
                 world.Step(kStepDt, kVelocityIterations, kPositionIterations);
+                for (b2Body* ball : pendingBallRemovals) {
+                    const auto ballIt = std::find(balls.begin(), balls.end(), ball);
+                    if (ballIt != balls.end()) {
+                        world.DestroyBody(ball);
+                        balls.erase(ballIt);
+                    }
+                }
+                pendingBallRemovals.clear();
                 accumulator -= kStepDt;
             }
 
@@ -410,16 +475,6 @@ int main() {
             for (Block& block : blocks) {
                 if (block.knocked) {
                     ++knockedCount;
-                }
-            }
-
-            for (auto it = balls.begin(); it != balls.end();) {
-                b2Vec2 position = (*it)->GetPosition();
-                if (position.x < 0.0f || position.x > kWorldWidth || position.y < kRemoveBelowY) {
-                    world.DestroyBody(*it);
-                    it = balls.erase(it);
-                } else {
-                    ++it;
                 }
             }
 
