@@ -57,8 +57,7 @@ constexpr float kBlockHalf = 0.4f;
 constexpr float kTowerLeftX = 19.0f;
 constexpr int kTowerColumns = 3;
 constexpr int kTowerRows = 5;
-
-constexpr float kKnockDistance = 0.3f;
+constexpr float kKnockImpactSpeed = 0.1f;
 
 constexpr float kLineThickness = 2.0f;
 constexpr int kCircleSegments = 24;
@@ -81,8 +80,82 @@ constexpr float kAmmoStep = 24.0f;
 
 struct Block {
     b2Body* body;
-    b2Vec2 start;
     bool knocked;
+};
+
+class CannonContactListener final : public b2ContactListener {
+public:
+    CannonContactListener(std::vector<Block>& blocks, const std::vector<b2Body*>& balls)
+        : blocks_(blocks), balls_(balls) {}
+
+    void BeginContact(b2Contact* contact) override {
+        b2Body* bodyA = contact->GetFixtureA()->GetBody();
+        b2Body* bodyB = contact->GetFixtureB()->GetBody();
+        Block* blockA = findBlock(bodyA);
+        Block* blockB = findBlock(bodyB);
+
+        if (blockA && isBall(bodyB)) {
+            blockA->knocked = true;
+        }
+        if (blockB && isBall(bodyA)) {
+            blockB->knocked = true;
+        }
+
+        markChainContact(blockA, blockB);
+    }
+
+    void PreSolve(b2Contact* contact, const b2Manifold*) override {
+        Block* blockA = findBlock(contact->GetFixtureA()->GetBody());
+        Block* blockB = findBlock(contact->GetFixtureB()->GetBody());
+        if (!blockA || !blockB || (!blockA->knocked && !blockB->knocked) ||
+            contact->GetManifold()->pointCount == 0) {
+            return;
+        }
+
+        b2WorldManifold worldManifold;
+        contact->GetWorldManifold(&worldManifold);
+        const b2Vec2 velocityA = contact->GetFixtureA()->GetBody()->GetLinearVelocityFromWorldPoint(
+            worldManifold.points[0]);
+        const b2Vec2 velocityB = contact->GetFixtureB()->GetBody()->GetLinearVelocityFromWorldPoint(
+            worldManifold.points[0]);
+        const float relativeImpactSpeed =
+            b2Dot(velocityA - velocityB, worldManifold.normal);
+
+        if (blockA->knocked && relativeImpactSpeed > kKnockImpactSpeed) {
+            blockB->knocked = true;
+        }
+        if (blockB->knocked && relativeImpactSpeed < -kKnockImpactSpeed) {
+            blockA->knocked = true;
+        }
+    }
+
+private:
+    Block* findBlock(const b2Body* body) {
+        for (Block& block : blocks_) {
+            if (block.body == body) {
+                return &block;
+            }
+        }
+        return nullptr;
+    }
+
+    bool isBall(const b2Body* body) const {
+        return std::find(balls_.begin(), balls_.end(), body) != balls_.end();
+    }
+
+    static void markChainContact(Block* blockA, Block* blockB) {
+        if (blockA && blockB) {
+            if (blockA->knocked) {
+                blockB->knocked = true;
+            }
+            if (blockB->knocked) {
+                blockA->knocked = true;
+            }
+        }
+    }
+
+    std::vector<Block>& blocks_;
+    const std::vector<b2Body*>& balls_;
 };
 
 float metersToPixelsX(float xMeters) {
@@ -170,7 +243,7 @@ void buildTower(b2World& world, std::vector<Block>& blocks) {
             fixtureDef.restitution = 0.0f;
             body->CreateFixture(&fixtureDef);
 
-            blocks.push_back({body, body->GetPosition(), false});
+            blocks.push_back({body, false});
         }
     }
 }
@@ -266,6 +339,8 @@ int main() {
         buildTower(world, blocks);
 
         std::vector<b2Body*> balls;
+        CannonContactListener contactListener(blocks, balls);
+        world.SetContactListener(&contactListener);
 
         glClearColor(0.2f, 0.3f, 0.3f, 1.0f);
 
@@ -333,9 +408,6 @@ int main() {
 
             int knockedCount = 0;
             for (Block& block : blocks) {
-                if ((block.body->GetPosition() - block.start).Length() > kKnockDistance) {
-                    block.knocked = true;
-                }
                 if (block.knocked) {
                     ++knockedCount;
                 }
