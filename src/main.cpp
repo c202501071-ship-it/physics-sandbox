@@ -409,13 +409,25 @@ void drawBarrel(float angle) {
     gfx::drawBox(metersToPixelsX(kPivotX + 0.5f * kBarrelLength * std::cos(angle)),
                  metersToPixelsY(kPivotY + 0.5f * kBarrelLength * std::sin(angle)),
                  kBarrelLength * kPixelsPerMeter, kBarrelHalfThickness * 2.0f * kPixelsPerMeter,
-                 -angle, 0.6f, 0.6f, 0.7f);
+                 -angle, 0.83f, 0.43f, 0.2f);
 }
 
-void drawMuzzle(float angle) {
+void drawMuzzle(float angle, AmmoType ammoType) {
     b2Vec2 muzzle = muzzlePoint(angle);
+    float r = 0.98f;
+    float g = 0.72f;
+    float b = 0.24f;
+    if (ammoType == AmmoType::Ghost) {
+        r = 0.2f;
+        g = 0.9f;
+        b = 1.0f;
+    } else if (ammoType == AmmoType::Bomb) {
+        r = 0.95f;
+        g = 0.25f;
+        b = 0.3f;
+    }
     gfx::drawBox(metersToPixelsX(muzzle.x), metersToPixelsY(muzzle.y), kMuzzleSize, kMuzzleSize,
-                 0.0f, 1.0f, 0.9f, 0.3f);
+                 0.0f, r, g, b);
 }
 
 void drawPowerBar(float power) {
@@ -589,7 +601,7 @@ int main() {
                                                pendingBlockDestructions, pendingDetonations);
         world.SetContactListener(&contactListener);
 
-        glClearColor(0.2f, 0.3f, 0.3f, 1.0f);
+        glClearColor(0.06f, 0.09f, 0.16f, 1.0f);
 
         float power = kMinPower;
         bool charging = false;
@@ -720,10 +732,10 @@ int main() {
 
             glClear(GL_COLOR_BUFFER_BIT);
 
-            drawBoxBody(ground, kGroundHalfWidth, kGroundHalfHeight, 0.35f, 0.35f, 0.4f);
-            drawBoxBody(base, kBaseHalfWidth, kBaseHalfHeight, 0.35f, 0.35f, 0.4f);
+            drawBoxBody(ground, kGroundHalfWidth, kGroundHalfHeight, 0.25f, 0.38f, 0.32f);
+            drawBoxBody(base, kBaseHalfWidth, kBaseHalfHeight, 0.15f, 0.2f, 0.3f);
             drawBarrel(aimAngle);
-            drawMuzzle(aimAngle);
+            drawMuzzle(aimAngle, selectedAmmo);
             drawPowerBar(power);
             drawArcPreview(world, aimAngle, power, selectedAmmo);
             for (int i = 0; i < shotsLeft; ++i) {
