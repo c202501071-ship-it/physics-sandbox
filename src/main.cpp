@@ -185,6 +185,23 @@ private:
     std::vector<b2Body*>& pendingBallRemovals_;
 };
 
+class ClosestRayCastCallback final : public b2RayCastCallback {
+public:
+    float ReportFixture(b2Fixture* fixture, const b2Vec2& point, const b2Vec2&,
+                        float fraction) override {
+        fixture_ = fixture;
+        point_ = point;
+        return fraction;
+    }
+
+    bool hit() const { return fixture_ != nullptr; }
+    b2Vec2 point() const { return point_; }
+
+private:
+    b2Fixture* fixture_ = nullptr;
+    b2Vec2 point_ = b2Vec2_zero;
+};
+
 float metersToPixelsX(float xMeters) {
     return xMeters * kPixelsPerMeter;
 }
@@ -335,19 +352,30 @@ b2Body* createBall(b2World& world, b2Vec2 position) {
     return body;
 }
 
-void drawArcPreview(float angle, float power) {
+void drawArcPreview(const b2World& world, float angle, float power) {
     b2Vec2 start = muzzlePoint(angle);
+    b2Vec2 previous = start;
     float vx = power * std::cos(angle);
     float vy = power * std::sin(angle);
     for (int i = 1; i <= kPreviewDots; ++i) {
         float t = i * kPreviewStep;
-        float x = start.x + vx * t;
-        float y = start.y + vy * t - 0.5f * kGravity * t * t;
-        if (y < kGroundTop || x > kWorldWidth) {
+        b2Vec2 current(start.x + vx * t, start.y + vy * t - 0.5f * kGravity * t * t);
+
+        ClosestRayCastCallback callback;
+        world.RayCast(&callback, previous, current);
+        if (callback.hit()) {
+            const b2Vec2 hitPoint = callback.point();
+            gfx::drawBox(metersToPixelsX(hitPoint.x), metersToPixelsY(hitPoint.y), kDotSize,
+                         kDotSize, 0.0f, 1.0f, 1.0f, 1.0f);
             break;
         }
-        gfx::drawBox(metersToPixelsX(x), metersToPixelsY(y), kDotSize, kDotSize, 0.0f, 1.0f, 1.0f,
-                     1.0f);
+        if (current.y < kGroundTop || current.x > kWorldWidth) {
+            break;
+        }
+
+        gfx::drawBox(metersToPixelsX(current.x), metersToPixelsY(current.y), kDotSize, kDotSize,
+                     0.0f, 1.0f, 1.0f, 1.0f);
+        previous = current;
     }
 }
 
@@ -506,7 +534,7 @@ int main() {
             drawBarrel(aimAngle);
             drawMuzzle(aimAngle);
             drawPowerBar(power);
-            drawArcPreview(aimAngle, power);
+            drawArcPreview(world, aimAngle, power);
             for (int i = 0; i < shotsLeft; ++i) {
                 gfx::drawBox(kAmmoX + i * kAmmoStep, kAmmoY, kAmmoSize, kAmmoSize, 0.0f, 1.0f,
                              0.4f, 0.4f);
