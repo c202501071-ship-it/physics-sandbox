@@ -66,6 +66,16 @@ constexpr int kCircleSegments = 24;
 constexpr float kBallRadius = 0.2f;
 constexpr float kBallDensity = 3.0f;
 
+constexpr uint16 kCategoryGround = 0x0001;
+constexpr uint16 kCategoryBlock = 0x0002;
+constexpr uint16 kCategoryNormalBall = 0x0004;
+constexpr uint16 kCategoryGhostBall = 0x0008;
+constexpr uint16 kCategoryExitSensor = 0x0010;
+constexpr uint16 kNormalBallMask = kCategoryGround | kCategoryBlock | kCategoryExitSensor;
+constexpr uint16 kGhostBallMask = kCategoryGround | kCategoryExitSensor;
+
+enum class AmmoType { Normal, Ghost };
+
 constexpr float kWorldWidth = kWindowWidth / kPixelsPerMeter;
 constexpr float kRemoveBelowY = -10.0f;
 constexpr float kExitSensorDepth = 3.0f;
@@ -220,8 +230,15 @@ private:
 
 class ClosestRayCastCallback final : public b2RayCastCallback {
 public:
+    explicit ClosestRayCastCallback(uint16 allowedCategories)
+        : allowedCategories_(allowedCategories) {}
+
     float ReportFixture(b2Fixture* fixture, const b2Vec2& point, const b2Vec2&,
                         float fraction) override {
+        if (fixture->IsSensor() ||
+            (fixture->GetFilterData().categoryBits & allowedCategories_) == 0) {
+            return -1.0f;
+        }
         fixture_ = fixture;
         point_ = point;
         return fraction;
@@ -231,6 +248,7 @@ public:
     b2Vec2 point() const { return point_; }
 
 private:
+    uint16 allowedCategories_;
     b2Fixture* fixture_ = nullptr;
     b2Vec2 point_ = b2Vec2_zero;
 };
@@ -270,6 +288,8 @@ b2Body* createStaticBox(b2World& world, float x, float y, float halfWidth, float
     b2FixtureDef fixtureDef;
     fixtureDef.shape = &shape;
     fixtureDef.friction = 0.6f;
+    fixtureDef.filter.categoryBits = kCategoryGround;
+    fixtureDef.filter.maskBits = kCategoryBlock | kCategoryNormalBall | kCategoryGhostBall;
     body->CreateFixture(&fixtureDef);
 
     return body;
@@ -287,6 +307,8 @@ b2Fixture* createStaticSensorBox(b2World& world, float x, float y, float halfWid
     b2FixtureDef fixtureDef;
     fixtureDef.shape = &shape;
     fixtureDef.isSensor = true;
+    fixtureDef.filter.categoryBits = kCategoryExitSensor;
+    fixtureDef.filter.maskBits = kCategoryNormalBall | kCategoryGhostBall;
     return body->CreateFixture(&fixtureDef);
 }
 
@@ -333,6 +355,8 @@ void buildTower(b2World& world, std::vector<Block>& blocks) {
             fixtureDef.density = 1.0f;
             fixtureDef.friction = 0.6f;
             fixtureDef.restitution = 0.0f;
+            fixtureDef.filter.categoryBits = kCategoryBlock;
+            fixtureDef.filter.maskBits = kCategoryGround | kCategoryBlock | kCategoryNormalBall;
             body->CreateFixture(&fixtureDef);
 
             blocks.push_back({body, false});
@@ -362,7 +386,7 @@ void drawCircle(b2Vec2 center, float radius, float r, float g, float b) {
     }
 }
 
-b2Body* createBall(b2World& world, b2Vec2 position) {
+b2Body* createBall(b2World& world, b2Vec2 position, AmmoType ammoType) {
     b2BodyDef bodyDef;
     bodyDef.type = b2_dynamicBody;
     bodyDef.position = position;
@@ -380,12 +404,19 @@ b2Body* createBall(b2World& world, b2Vec2 position) {
     fixtureDef.density = kBallDensity;
     fixtureDef.friction = 0.4f;
     fixtureDef.restitution = 0.2f;
+    if (ammoType == AmmoType::Ghost) {
+        fixtureDef.filter.categoryBits = kCategoryGhostBall;
+        fixtureDef.filter.maskBits = kGhostBallMask;
+    } else {
+        fixtureDef.filter.categoryBits = kCategoryNormalBall;
+        fixtureDef.filter.maskBits = kNormalBallMask;
+    }
     body->CreateFixture(&fixtureDef);
 
     return body;
 }
 
-void drawArcPreview(const b2World& world, float angle, float power) {
+void drawArcPreview(const b2World& world, float angle, float power, AmmoType ammoType) {
     b2Vec2 start = muzzlePoint(angle);
     b2Vec2 previous = start;
     float vx = power * std::cos(angle);
@@ -394,7 +425,10 @@ void drawArcPreview(const b2World& world, float angle, float power) {
         float t = i * kPreviewStep;
         b2Vec2 current(start.x + vx * t, start.y + vy * t - 0.5f * kGravity * t * t);
 
-        ClosestRayCastCallback callback;
+        const uint16 allowedCategories = ammoType == AmmoType::Ghost
+                                             ? kCategoryGround
+                                             : kCategoryGround | kCategoryBlock;
+        ClosestRayCastCallback callback(allowedCategories);
         world.RayCast(&callback, previous, current);
         if (callback.hit()) {
             const b2Vec2 hitPoint = callback.point();
@@ -469,6 +503,7 @@ int main() {
         int shotsLeft = kShots;
         bool gameOver = false;
         bool rWasDown = false;
+        AmmoType selectedAmmo = AmmoType::Normal;
         std::string lastTitle;
 
         double previousTime = glfwGetTime();
@@ -503,6 +538,12 @@ int main() {
             }
             rWasDown = rDown;
 
+            if (window.isKeyPressed(GLFW_KEY_1)) {
+                selectedAmmo = AmmoType::Normal;
+            } else if (window.isKeyPressed(GLFW_KEY_2)) {
+                selectedAmmo = AmmoType::Ghost;
+            }
+
             double mouseX = 0.0, mouseY = 0.0;
             window.getCursorPosition(mouseX, mouseY);
             float dx = pixelsToMetersX(static_cast<float>(mouseX)) - kPivotX;
@@ -514,7 +555,7 @@ int main() {
                 charging = true;
                 power = std::min(power + kChargeRate * frameTime, kMaxPower);
             } else if (charging && !mouseDown) {
-                b2Body* ball = createBall(world, muzzlePoint(aimAngle));
+                b2Body* ball = createBall(world, muzzlePoint(aimAngle), selectedAmmo);
                 float impulse = ball->GetMass() * power;
                 ball->ApplyLinearImpulseToCenter(
                     b2Vec2(impulse * std::cos(aimAngle), impulse * std::sin(aimAngle)), true);
@@ -560,7 +601,9 @@ int main() {
                 power = kMinPower;
             }
 
-            std::string title = std::string("Cannon | shots: ") + std::to_string(shotsLeft) +
+            const char* ammoName = selectedAmmo == AmmoType::Ghost ? "ghost" : "normal";
+            std::string title = std::string("Cannon | ammo: ") + ammoName + " | shots: " +
+                                std::to_string(shotsLeft) +
                                 " | knocked: " + std::to_string(knockedCount) + "/" +
                                 std::to_string(blocks.size());
             if (won) {
@@ -580,7 +623,7 @@ int main() {
             drawBarrel(aimAngle);
             drawMuzzle(aimAngle);
             drawPowerBar(power);
-            drawArcPreview(world, aimAngle, power);
+            drawArcPreview(world, aimAngle, power, selectedAmmo);
             for (int i = 0; i < shotsLeft; ++i) {
                 gfx::drawBox(kAmmoX + i * kAmmoStep, kAmmoY, kAmmoSize, kAmmoSize, 0.0f, 1.0f,
                              0.4f, 0.4f);
