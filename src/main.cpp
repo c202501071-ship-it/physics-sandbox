@@ -58,6 +58,7 @@ constexpr float kTowerLeftX = 19.0f;
 constexpr int kTowerColumns = 3;
 constexpr int kTowerRows = 5;
 constexpr float kKnockImpactSpeed = 0.1f;
+constexpr float kBlockBreakImpulse = 10.0f;
 
 constexpr float kLineThickness = 2.0f;
 constexpr int kCircleSegments = 24;
@@ -89,11 +90,13 @@ class CannonContactListener final : public b2ContactListener {
 public:
     CannonContactListener(std::vector<Block>& blocks, const std::vector<b2Body*>& balls,
                           const std::vector<b2Fixture*>& exitSensors,
-                          std::vector<b2Body*>& pendingBallRemovals)
+                          std::vector<b2Body*>& pendingBallRemovals,
+                          std::vector<Block*>& pendingBlockDestructions)
         : blocks_(blocks),
           balls_(balls),
           exitSensors_(exitSensors),
-          pendingBallRemovals_(pendingBallRemovals) {}
+          pendingBallRemovals_(pendingBallRemovals),
+          pendingBlockDestructions_(pendingBlockDestructions) {}
 
     void BeginContact(b2Contact* contact) override {
         b2Body* bodyA = contact->GetFixtureA()->GetBody();
@@ -143,10 +146,31 @@ public:
         }
     }
 
+    void PostSolve(b2Contact* contact, const b2ContactImpulse* impulse) override {
+        float totalNormalImpulse = 0.0f;
+        for (int32 i = 0; i < impulse->count; ++i) {
+            totalNormalImpulse += impulse->normalImpulses[i];
+        }
+        if (totalNormalImpulse < kBlockBreakImpulse) {
+            return;
+        }
+
+        b2Body* bodyA = contact->GetFixtureA()->GetBody();
+        b2Body* bodyB = contact->GetFixtureB()->GetBody();
+        Block* blockA = findBlock(bodyA);
+        Block* blockB = findBlock(bodyB);
+        if (blockA && isBall(bodyB)) {
+            queueBlockDestruction(blockA);
+        }
+        if (blockB && isBall(bodyA)) {
+            queueBlockDestruction(blockB);
+        }
+    }
+
 private:
     Block* findBlock(const b2Body* body) {
         for (Block& block : blocks_) {
-            if (block.body == body) {
+            if (block.body && block.body == body) {
                 return &block;
             }
         }
@@ -168,6 +192,14 @@ private:
         }
     }
 
+    void queueBlockDestruction(Block* block) {
+        block->knocked = true;
+        if (std::find(pendingBlockDestructions_.begin(), pendingBlockDestructions_.end(), block) ==
+            pendingBlockDestructions_.end()) {
+            pendingBlockDestructions_.push_back(block);
+        }
+    }
+
     static void markChainContact(Block* blockA, Block* blockB) {
         if (blockA && blockB) {
             if (blockA->knocked) {
@@ -183,6 +215,7 @@ private:
     const std::vector<b2Body*>& balls_;
     const std::vector<b2Fixture*>& exitSensors_;
     std::vector<b2Body*>& pendingBallRemovals_;
+    std::vector<Block*>& pendingBlockDestructions_;
 };
 
 class ClosestRayCastCallback final : public b2RayCastCallback {
@@ -424,7 +457,9 @@ int main() {
 
         std::vector<b2Body*> balls;
         std::vector<b2Body*> pendingBallRemovals;
-        CannonContactListener contactListener(blocks, balls, exitSensors, pendingBallRemovals);
+        std::vector<Block*> pendingBlockDestructions;
+        CannonContactListener contactListener(blocks, balls, exitSensors, pendingBallRemovals,
+                                               pendingBlockDestructions);
         world.SetContactListener(&contactListener);
 
         glClearColor(0.2f, 0.3f, 0.3f, 1.0f);
@@ -449,9 +484,13 @@ int main() {
             bool rDown = window.isKeyPressed(GLFW_KEY_R);
             if (rDown && !rWasDown) {
                 for (const Block& block : blocks) {
-                    world.DestroyBody(block.body);
+                    if (block.body) {
+                        world.DestroyBody(block.body);
+                    }
                 }
                 blocks.clear();
+                pendingBallRemovals.clear();
+                pendingBlockDestructions.clear();
                 buildTower(world, blocks);
                 for (b2Body* ball : balls) {
                     world.DestroyBody(ball);
@@ -496,6 +535,13 @@ int main() {
                     }
                 }
                 pendingBallRemovals.clear();
+                for (Block* block : pendingBlockDestructions) {
+                    if (block->body) {
+                        world.DestroyBody(block->body);
+                        block->body = nullptr;
+                    }
+                }
+                pendingBlockDestructions.clear();
                 accumulator -= kStepDt;
             }
 
@@ -540,6 +586,9 @@ int main() {
                              0.4f, 0.4f);
             }
             for (const Block& block : blocks) {
+                if (!block.body) {
+                    continue;
+                }
                 float r = 1.0f, g = 0.6f, b = 0.2f;
                 if (block.knocked) {
                     r = 0.4f;
