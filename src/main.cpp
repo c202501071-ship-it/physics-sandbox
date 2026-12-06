@@ -68,6 +68,7 @@ constexpr float kBallDensity = 3.0f;
 constexpr float kBombBlastRadius = 2.5f;
 constexpr float kBombBlastImpulse = 12.0f;
 
+// Each fixture belongs to one category; its mask lists the categories it may collide with.
 constexpr uint16 kCategoryGround = 0x0001;
 constexpr uint16 kCategoryBlock = 0x0002;
 constexpr uint16 kCategoryNormalBall = 0x0004;
@@ -120,6 +121,8 @@ public:
           pendingDetonations_(pendingDetonations) {}
 
     void BeginContact(b2Contact* contact) override {
+        // Contact callbacks run during world.Step, so queue body destruction and explosions for
+        // the main loop to process after Box2D unlocks the world.
         b2Fixture* fixtureA = contact->GetFixtureA();
         b2Fixture* fixtureB = contact->GetFixtureB();
         b2Body* bodyA = fixtureA->GetBody();
@@ -147,10 +150,13 @@ public:
             blockB->knocked = true;
         }
 
+        // A newly started contact can continue a chain from a block already counted as knocked.
         markChainContact(blockA, blockB);
     }
 
     void PreSolve(b2Contact* contact, const b2Manifold*) override {
+        // Use velocity along the contact normal to distinguish a real block-to-block impact from
+        // bodies moving apart; the normal's direction depends on fixture order.
         Block* blockA = findBlock(contact->GetFixtureA()->GetBody());
         Block* blockB = findBlock(contact->GetFixtureB()->GetBody());
         if (!blockA || !blockB || (!blockA->knocked && !blockB->knocked) ||
@@ -176,6 +182,7 @@ public:
     }
 
     void PostSolve(b2Contact* contact, const b2ContactImpulse* impulse) override {
+        // Sum the solver's normal impulses across contact points to measure impact strength.
         float totalNormalImpulse = 0.0f;
         for (int32 i = 0; i < impulse->count; ++i) {
             totalNormalImpulse += impulse->normalImpulses[i];
@@ -219,6 +226,7 @@ private:
     }
 
     void queueBallRemoval(b2Body* ball) {
+        // A ball may overlap multiple exit fixtures, but should only be destroyed once.
         if (std::find(pendingBallRemovals_.begin(), pendingBallRemovals_.end(), ball) ==
             pendingBallRemovals_.end()) {
             pendingBallRemovals_.push_back(ball);
@@ -226,6 +234,7 @@ private:
     }
 
     void queueDetonation(b2Body* bomb) {
+        // Save the impact position before removal, and deduplicate simultaneous fixture contacts.
         const auto detonation = std::find_if(
             pendingDetonations_.begin(), pendingDetonations_.end(),
             [bomb](const PendingDetonation& pending) { return pending.body == bomb; });
@@ -267,6 +276,7 @@ public:
     explicit BlastQueryCallback(std::vector<Block>& blocks) : blocks_(blocks) {}
 
     bool ReportFixture(b2Fixture* fixture) override {
+        // QueryAABB reports fixtures, so collect each owning block only once.
         Block* block = findBlock(fixture->GetBody());
         if (block && std::find(candidates_.begin(), candidates_.end(), block) == candidates_.end()) {
             candidates_.push_back(block);
@@ -291,6 +301,7 @@ private:
 };
 
 void detonateBomb(b2World& world, std::vector<Block>& blocks, b2Vec2 position) {
+    // The AABB cheaply narrows the search; the radial distance check below defines the true blast.
     b2AABB blastBounds;
     blastBounds.lowerBound.Set(position.x - kBombBlastRadius, position.y - kBombBlastRadius);
     blastBounds.upperBound.Set(position.x + kBombBlastRadius, position.y + kBombBlastRadius);
@@ -309,6 +320,7 @@ void detonateBomb(b2World& world, std::vector<Block>& blocks, b2Vec2 position) {
         }
 
         block->knocked = true;
+        // Scale the impulse linearly to zero at the blast edge, then apply it radially outward.
         const float falloff = 1.0f - distance / kBombBlastRadius;
         direction *= kBombBlastImpulse * falloff / distance;
         block->body->ApplyLinearImpulseToCenter(direction, true);
@@ -322,6 +334,8 @@ public:
 
     float ReportFixture(b2Fixture* fixture, const b2Vec2& point, const b2Vec2&,
                         float fraction) override {
+        // Ignore sensors and categories this ammo cannot hit; returning the hit fraction clips
+        // later ray tests to the closest valid fixture on this trajectory segment.
         if (fixture->IsSensor() ||
             (fixture->GetFilterData().categoryBits & allowedCategories_) == 0) {
             return -1.0f;
@@ -345,6 +359,7 @@ float metersToPixelsX(float xMeters) {
 }
 
 float metersToPixelsY(float yMeters) {
+    // Physics y grows upward, but window coordinates grow downward.
     return kWindowHeight - yMeters * kPixelsPerMeter;
 }
 
@@ -394,6 +409,7 @@ b2Fixture* createStaticSensorBox(b2World& world, float x, float y, float halfWid
 
     b2FixtureDef fixtureDef;
     fixtureDef.shape = &shape;
+    // Sensors report overlap without pushing or stopping the projectile.
     fixtureDef.isSensor = true;
     fixtureDef.filter.categoryBits = kCategoryExitSensor;
     fixtureDef.filter.maskBits = kCategoryNormalBall | kCategoryGhostBall | kCategoryBomb;
@@ -526,6 +542,7 @@ void drawArcPreview(const b2World& world, float angle, float power, AmmoType amm
     float vx = power * std::cos(angle);
     float vy = power * std::sin(angle);
     for (int i = 1; i <= kPreviewDots; ++i) {
+        // Raycast consecutive samples so the query follows the curved path instead of a chord.
         float t = i * kPreviewStep;
         b2Vec2 current(start.x + vx * t, start.y + vy * t - 0.5f * kGravity * t * t);
 
@@ -676,6 +693,7 @@ int main() {
             accumulator += frameTime;
             while (accumulator >= kStepDt) {
                 world.Step(kStepDt, kVelocityIterations, kPositionIterations);
+                // Resolve queued world changes only after Step, while Box2D is no longer locked.
                 for (const PendingDetonation& detonation : pendingDetonations) {
                     detonateBomb(world, blocks, detonation.position);
                 }
@@ -705,6 +723,7 @@ int main() {
                 }
             }
 
+            // Keep destroyed blocks in the vector (with a null body) so the target total stays fixed.
             bool won = knockedCount == static_cast<int>(blocks.size());
             bool lost = !won && shotsLeft == 0 && isSettled(world);
             gameOver = won || lost;
