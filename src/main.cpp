@@ -65,16 +65,20 @@ constexpr int kCircleSegments = 24;
 
 constexpr float kBallRadius = 0.2f;
 constexpr float kBallDensity = 3.0f;
+constexpr float kBombBlastRadius = 2.5f;
+constexpr float kBombBlastImpulse = 12.0f;
 
 constexpr uint16 kCategoryGround = 0x0001;
 constexpr uint16 kCategoryBlock = 0x0002;
 constexpr uint16 kCategoryNormalBall = 0x0004;
 constexpr uint16 kCategoryGhostBall = 0x0008;
 constexpr uint16 kCategoryExitSensor = 0x0010;
+constexpr uint16 kCategoryBomb = 0x0020;
 constexpr uint16 kNormalBallMask = kCategoryGround | kCategoryBlock | kCategoryExitSensor;
 constexpr uint16 kGhostBallMask = kCategoryGround | kCategoryExitSensor;
+constexpr uint16 kBombMask = kCategoryGround | kCategoryBlock | kCategoryExitSensor;
 
-enum class AmmoType { Normal, Ghost };
+enum class AmmoType { Normal, Ghost, Bomb };
 
 constexpr float kWorldWidth = kWindowWidth / kPixelsPerMeter;
 constexpr float kRemoveBelowY = -10.0f;
@@ -96,26 +100,41 @@ struct Block {
     bool knocked;
 };
 
+struct PendingDetonation {
+    b2Body* body;
+    b2Vec2 position;
+};
+
 class CannonContactListener final : public b2ContactListener {
 public:
     CannonContactListener(std::vector<Block>& blocks, const std::vector<b2Body*>& balls,
                           const std::vector<b2Fixture*>& exitSensors,
                           std::vector<b2Body*>& pendingBallRemovals,
-                          std::vector<Block*>& pendingBlockDestructions)
+                          std::vector<Block*>& pendingBlockDestructions,
+                          std::vector<PendingDetonation>& pendingDetonations)
         : blocks_(blocks),
           balls_(balls),
           exitSensors_(exitSensors),
           pendingBallRemovals_(pendingBallRemovals),
-          pendingBlockDestructions_(pendingBlockDestructions) {}
+          pendingBlockDestructions_(pendingBlockDestructions),
+          pendingDetonations_(pendingDetonations) {}
 
     void BeginContact(b2Contact* contact) override {
-        b2Body* bodyA = contact->GetFixtureA()->GetBody();
-        b2Body* bodyB = contact->GetFixtureB()->GetBody();
-        if (isExitSensor(contact->GetFixtureA()) && isBall(bodyB)) {
+        b2Fixture* fixtureA = contact->GetFixtureA();
+        b2Fixture* fixtureB = contact->GetFixtureB();
+        b2Body* bodyA = fixtureA->GetBody();
+        b2Body* bodyB = fixtureB->GetBody();
+        if (isExitSensor(fixtureA) && isBall(bodyB)) {
             queueBallRemoval(bodyB);
         }
-        if (isExitSensor(contact->GetFixtureB()) && isBall(bodyA)) {
+        if (isExitSensor(fixtureB) && isBall(bodyA)) {
             queueBallRemoval(bodyA);
+        }
+        if (isBomb(fixtureA) && !fixtureB->IsSensor()) {
+            queueDetonation(bodyA);
+        }
+        if (isBomb(fixtureB) && !fixtureA->IsSensor()) {
+            queueDetonation(bodyB);
         }
 
         Block* blockA = findBlock(bodyA);
@@ -169,10 +188,10 @@ public:
         b2Body* bodyB = contact->GetFixtureB()->GetBody();
         Block* blockA = findBlock(bodyA);
         Block* blockB = findBlock(bodyB);
-        if (blockA && isBall(bodyB)) {
+        if (blockA && isBall(bodyB) && !isBomb(contact->GetFixtureB())) {
             queueBlockDestruction(blockA);
         }
-        if (blockB && isBall(bodyA)) {
+        if (blockB && isBall(bodyA) && !isBomb(contact->GetFixtureA())) {
             queueBlockDestruction(blockB);
         }
     }
@@ -191,6 +210,10 @@ private:
         return std::find(balls_.begin(), balls_.end(), body) != balls_.end();
     }
 
+    static bool isBomb(const b2Fixture* fixture) {
+        return (fixture->GetFilterData().categoryBits & kCategoryBomb) != 0;
+    }
+
     bool isExitSensor(const b2Fixture* fixture) const {
         return std::find(exitSensors_.begin(), exitSensors_.end(), fixture) != exitSensors_.end();
     }
@@ -199,6 +222,16 @@ private:
         if (std::find(pendingBallRemovals_.begin(), pendingBallRemovals_.end(), ball) ==
             pendingBallRemovals_.end()) {
             pendingBallRemovals_.push_back(ball);
+        }
+    }
+
+    void queueDetonation(b2Body* bomb) {
+        const auto detonation = std::find_if(
+            pendingDetonations_.begin(), pendingDetonations_.end(),
+            [bomb](const PendingDetonation& pending) { return pending.body == bomb; });
+        if (detonation == pendingDetonations_.end()) {
+            pendingDetonations_.push_back({bomb, bomb->GetPosition()});
+            queueBallRemoval(bomb);
         }
     }
 
@@ -226,7 +259,61 @@ private:
     const std::vector<b2Fixture*>& exitSensors_;
     std::vector<b2Body*>& pendingBallRemovals_;
     std::vector<Block*>& pendingBlockDestructions_;
+    std::vector<PendingDetonation>& pendingDetonations_;
 };
+
+class BlastQueryCallback final : public b2QueryCallback {
+public:
+    explicit BlastQueryCallback(std::vector<Block>& blocks) : blocks_(blocks) {}
+
+    bool ReportFixture(b2Fixture* fixture) override {
+        Block* block = findBlock(fixture->GetBody());
+        if (block && std::find(candidates_.begin(), candidates_.end(), block) == candidates_.end()) {
+            candidates_.push_back(block);
+        }
+        return true;
+    }
+
+    const std::vector<Block*>& candidates() const { return candidates_; }
+
+private:
+    Block* findBlock(const b2Body* body) {
+        for (Block& block : blocks_) {
+            if (block.body == body) {
+                return &block;
+            }
+        }
+        return nullptr;
+    }
+
+    std::vector<Block>& blocks_;
+    std::vector<Block*> candidates_;
+};
+
+void detonateBomb(b2World& world, std::vector<Block>& blocks, b2Vec2 position) {
+    b2AABB blastBounds;
+    blastBounds.lowerBound.Set(position.x - kBombBlastRadius, position.y - kBombBlastRadius);
+    blastBounds.upperBound.Set(position.x + kBombBlastRadius, position.y + kBombBlastRadius);
+
+    BlastQueryCallback callback(blocks);
+    world.QueryAABB(&callback, blastBounds);
+    for (Block* block : callback.candidates()) {
+        if (!block->body) {
+            continue;
+        }
+
+        b2Vec2 direction = block->body->GetWorldCenter() - position;
+        const float distance = direction.Length();
+        if (distance <= 0.0f || distance > kBombBlastRadius) {
+            continue;
+        }
+
+        block->knocked = true;
+        const float falloff = 1.0f - distance / kBombBlastRadius;
+        direction *= kBombBlastImpulse * falloff / distance;
+        block->body->ApplyLinearImpulseToCenter(direction, true);
+    }
+}
 
 class ClosestRayCastCallback final : public b2RayCastCallback {
 public:
@@ -289,7 +376,8 @@ b2Body* createStaticBox(b2World& world, float x, float y, float halfWidth, float
     fixtureDef.shape = &shape;
     fixtureDef.friction = 0.6f;
     fixtureDef.filter.categoryBits = kCategoryGround;
-    fixtureDef.filter.maskBits = kCategoryBlock | kCategoryNormalBall | kCategoryGhostBall;
+    fixtureDef.filter.maskBits =
+        kCategoryBlock | kCategoryNormalBall | kCategoryGhostBall | kCategoryBomb;
     body->CreateFixture(&fixtureDef);
 
     return body;
@@ -308,7 +396,7 @@ b2Fixture* createStaticSensorBox(b2World& world, float x, float y, float halfWid
     fixtureDef.shape = &shape;
     fixtureDef.isSensor = true;
     fixtureDef.filter.categoryBits = kCategoryExitSensor;
-    fixtureDef.filter.maskBits = kCategoryNormalBall | kCategoryGhostBall;
+    fixtureDef.filter.maskBits = kCategoryNormalBall | kCategoryGhostBall | kCategoryBomb;
     return body->CreateFixture(&fixtureDef);
 }
 
@@ -356,7 +444,8 @@ void buildTower(b2World& world, std::vector<Block>& blocks) {
             fixtureDef.friction = 0.6f;
             fixtureDef.restitution = 0.0f;
             fixtureDef.filter.categoryBits = kCategoryBlock;
-            fixtureDef.filter.maskBits = kCategoryGround | kCategoryBlock | kCategoryNormalBall;
+            fixtureDef.filter.maskBits =
+                kCategoryGround | kCategoryBlock | kCategoryNormalBall | kCategoryBomb;
             body->CreateFixture(&fixtureDef);
 
             blocks.push_back({body, false});
@@ -407,6 +496,9 @@ b2Body* createBall(b2World& world, b2Vec2 position, AmmoType ammoType) {
     if (ammoType == AmmoType::Ghost) {
         fixtureDef.filter.categoryBits = kCategoryGhostBall;
         fixtureDef.filter.maskBits = kGhostBallMask;
+    } else if (ammoType == AmmoType::Bomb) {
+        fixtureDef.filter.categoryBits = kCategoryBomb;
+        fixtureDef.filter.maskBits = kBombMask;
     } else {
         fixtureDef.filter.categoryBits = kCategoryNormalBall;
         fixtureDef.filter.maskBits = kNormalBallMask;
@@ -492,8 +584,9 @@ int main() {
         std::vector<b2Body*> balls;
         std::vector<b2Body*> pendingBallRemovals;
         std::vector<Block*> pendingBlockDestructions;
+        std::vector<PendingDetonation> pendingDetonations;
         CannonContactListener contactListener(blocks, balls, exitSensors, pendingBallRemovals,
-                                               pendingBlockDestructions);
+                                               pendingBlockDestructions, pendingDetonations);
         world.SetContactListener(&contactListener);
 
         glClearColor(0.2f, 0.3f, 0.3f, 1.0f);
@@ -526,6 +619,7 @@ int main() {
                 blocks.clear();
                 pendingBallRemovals.clear();
                 pendingBlockDestructions.clear();
+                pendingDetonations.clear();
                 buildTower(world, blocks);
                 for (b2Body* ball : balls) {
                     world.DestroyBody(ball);
@@ -542,6 +636,8 @@ int main() {
                 selectedAmmo = AmmoType::Normal;
             } else if (window.isKeyPressed(GLFW_KEY_2)) {
                 selectedAmmo = AmmoType::Ghost;
+            } else if (window.isKeyPressed(GLFW_KEY_3)) {
+                selectedAmmo = AmmoType::Bomb;
             }
 
             double mouseX = 0.0, mouseY = 0.0;
@@ -568,6 +664,10 @@ int main() {
             accumulator += frameTime;
             while (accumulator >= kStepDt) {
                 world.Step(kStepDt, kVelocityIterations, kPositionIterations);
+                for (const PendingDetonation& detonation : pendingDetonations) {
+                    detonateBomb(world, blocks, detonation.position);
+                }
+                pendingDetonations.clear();
                 for (b2Body* ball : pendingBallRemovals) {
                     const auto ballIt = std::find(balls.begin(), balls.end(), ball);
                     if (ballIt != balls.end()) {
@@ -601,7 +701,9 @@ int main() {
                 power = kMinPower;
             }
 
-            const char* ammoName = selectedAmmo == AmmoType::Ghost ? "ghost" : "normal";
+            const char* ammoName = selectedAmmo == AmmoType::Ghost
+                                       ? "ghost"
+                                       : selectedAmmo == AmmoType::Bomb ? "bomb" : "normal";
             std::string title = std::string("Cannon | ammo: ") + ammoName + " | shots: " +
                                 std::to_string(shotsLeft) +
                                 " | knocked: " + std::to_string(knockedCount) + "/" +
@@ -645,7 +747,11 @@ int main() {
                 drawBoxBody(block.body, kBlockHalf, kBlockHalf, r, g, b);
             }
             for (const b2Body* ball : balls) {
-                drawCircle(ball->GetPosition(), kBallRadius, 1.0f, 0.4f, 0.4f);
+                const uint16 category = ball->GetFixtureList()->GetFilterData().categoryBits;
+                const float r = category == kCategoryBomb ? 0.2f : 1.0f;
+                const float g = category == kCategoryBomb ? 0.2f : 0.4f;
+                const float b = category == kCategoryBomb ? 0.2f : 0.4f;
+                drawCircle(ball->GetPosition(), kBallRadius, r, g, b);
             }
 
             window.swapBuffers();
